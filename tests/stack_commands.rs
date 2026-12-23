@@ -749,6 +749,98 @@ fn rebase_preserves_ignored_files_when_the_new_base_tracks_their_path() {
     assert_eq!(fs::read_to_string(&keep).unwrap(), "unrelated ignored file");
 }
 
+fn write(root: &Path, file: &str, content: &str) {
+    let path = root.join(file);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, content).unwrap();
+}
+
+#[test]
+fn rebase_allows_unrelated_ignored_files_when_the_new_base_deletes_a_file() {
+    let repo = Repo::new(0);
+    repo.git(&["switch", "main"]);
+    repo.git(&["rm", "shared"]);
+    write(&repo.root, "app/new.py", "new\n");
+    repo.git(&["add", "app"]);
+    repo.git(&["commit", "-m", "delete one file, add another"]);
+    repo.git(&["push", "origin", "main"]);
+    repo.set("base", json!(repo.git(&["rev-parse", "main"])));
+    repo.git(&["switch", "c"]);
+    let ignored = ["app/local.py", "app/__pycache__/new.cpython-313.pyc"];
+    fs::write(repo.root.join(".git/info/exclude"), ignored.join("\n")).unwrap();
+    for file in ignored {
+        write(&repo.root, file, "local");
+    }
+
+    ok(repo.sms(&["rebase"]));
+
+    for file in ignored {
+        assert_eq!(fs::read_to_string(repo.root.join(file)).unwrap(), "local");
+    }
+}
+
+#[test]
+fn rebase_protects_ignored_files_in_the_way_of_a_directory_rename() {
+    // (files the stack adds, ignored file in git's way, where an addition lands)
+    let cases: [(&[&str], &str, &str); 3] = [
+        (&["old/added.py"], "new/added.py", "new/added.py"),
+        (&["old/added.py"], "new/added.py/cache", "new/added.py"),
+        // Git only moves the nested file when a sibling of sub/ is added too.
+        (
+            &["old/added.py", "old/sub/deep.py"],
+            "new/sub",
+            "new/sub/deep.py",
+        ),
+    ];
+    for (added, ignored, landed) in cases {
+        let repo = Repo::new(0);
+        repo.git(&["config", "merge.directoryRenames", "true"]);
+        // Put old/ under the whole stack, then rename it on the default branch.
+        repo.git(&["switch", "main"]);
+        write(&repo.root, "old/keep.py", "keep\n");
+        repo.git(&["add", "old"]);
+        repo.git(&["commit", "-m", "add old/"]);
+        repo.git(&["push", "origin", "main"]);
+        repo.set("base", json!(repo.git(&["rev-parse", "main"])));
+        repo.git(&["switch", "c"]);
+        ok(repo.sms(&["rebase", "--push"]));
+        for branch in ["a", "b", "c"] {
+            repo.publish_layer(branch, true);
+        }
+        repo.git(&["switch", "main"]);
+        repo.git(&["mv", "old", "new"]);
+        repo.git(&["commit", "-m", "rename old/ to new/"]);
+        repo.git(&["push", "origin", "main"]);
+        repo.set("base", json!(repo.git(&["rev-parse", "main"])));
+        repo.git(&["switch", "c"]);
+        for file in added {
+            write(&repo.root, file, "topic");
+        }
+        repo.git(&["add", "old"]);
+        repo.git(&["commit", "-m", "add under old/"]);
+        repo.publish_layer("c", false);
+        fs::write(repo.root.join(".git/info/exclude"), ignored).unwrap();
+        write(&repo.root, ignored, "local");
+
+        fails(
+            repo.sms(&["rebase"]),
+            "could overwrite an untracked or ignored local path",
+        );
+        assert_eq!(
+            fs::read_to_string(repo.root.join(ignored)).unwrap(),
+            "local"
+        );
+
+        // Out of the way, git does put the addition there.
+        fs::rename(repo.root.join(ignored), repo.temp.join("saved")).unwrap();
+        if ignored.starts_with(&format!("{landed}/")) {
+            fs::remove_dir(repo.root.join(landed)).unwrap();
+        }
+        ok(repo.sms(&["rebase", "--continue"]));
+        assert_eq!(fs::read_to_string(repo.root.join(landed)).unwrap(), "topic");
+    }
+}
+
 #[test]
 fn rebase_continue_protects_an_ignored_file_added_during_a_conflict() {
     let repo = Repo::new(0);

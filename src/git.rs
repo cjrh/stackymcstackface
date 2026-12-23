@@ -608,24 +608,35 @@ pub fn check_rebase_paths(target: &str, replay: Option<(&str, &str)>) -> Result<
     let changes = normalize(changes);
     let mut paths = nul_fields(&changes);
     let mut changed_roots = BTreeSet::new();
+    let mut added_files = BTreeSet::new();
+    let mut added_dirs = BTreeSet::new();
     let mut may_relocate = false;
     while let Some(status) = paths.next() {
         let path = paths.next().context("missing path in Git diff output")?;
         candidates.insert(path);
         changed_roots.insert(top_level(path));
         may_relocate |= status.eq_ignore_ascii_case(b"D");
+        if status.eq_ignore_ascii_case(b"A") {
+            let mut names = path.rsplit(|&byte| byte == b'/');
+            added_files.extend(names.next());
+            added_dirs.extend(names);
+        }
     }
     for original in nul_fields(&untracked) {
         let path = normalize(original.strip_suffix(b"/").unwrap_or(original).to_vec());
         let root = top_level(&path);
-        // A directory rename can send incoming paths to a different directory
-        // under a changed root. Err on the side of preserving files there.
+        // A directory rename can send an added file to another directory under
+        // a changed root. It keeps its name, so only a path sharing that name,
+        // or standing where one of its directories must go, is at risk.
         let relocated = may_relocate
-            && (changed_roots.contains(root)
-                || root
-                    .iter()
-                    .enumerate()
-                    .any(|(end, &byte)| byte == b'~' && changed_roots.contains(&root[..end])));
+            && has_name(&changed_roots, root)
+            && (path
+                .split(|&byte| byte == b'/')
+                .any(|part| has_name(&added_files, part))
+                || path
+                    .rsplit(|&byte| byte == b'/')
+                    .next()
+                    .is_some_and(|name| has_name(&added_dirs, name)));
         if relocated || path_overlaps(&candidates, &path, replay.is_some()) {
             bail!(
                 "Git rebase could overwrite an untracked or ignored local path {:?}; move it aside before retrying",
@@ -644,6 +655,15 @@ fn nul_fields(output: &[u8]) -> impl Iterator<Item = &[u8]> {
 
 fn top_level(path: &[u8]) -> &[u8] {
     path.split(|&byte| byte == b'/').next().unwrap_or_default()
+}
+
+/// Whether `part` is one of `names`, or one with a "~<side>" conflict suffix.
+fn has_name(names: &BTreeSet<&[u8]>, part: &[u8]) -> bool {
+    names.contains(part)
+        || part
+            .iter()
+            .enumerate()
+            .any(|(end, &byte)| byte == b'~' && names.contains(&part[..end]))
 }
 
 fn path_overlaps(candidates: &BTreeSet<&[u8]>, path: &[u8], replay: bool) -> bool {
