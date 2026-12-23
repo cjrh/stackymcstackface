@@ -779,66 +779,145 @@ fn rebase_allows_unrelated_ignored_files_when_the_new_base_deletes_a_file() {
     }
 }
 
-#[test]
-fn rebase_protects_ignored_files_in_the_way_of_a_directory_rename() {
-    // (files the stack adds, ignored file in git's way, where an addition lands)
-    let cases: [(&[&str], &str, &str); 3] = [
-        (&["old/added.py"], "new/added.py", "new/added.py"),
-        (&["old/added.py"], "new/added.py/cache", "new/added.py"),
-        // Git only moves the nested file when a sibling of sub/ is added too.
-        (
-            &["old/added.py", "old/sub/deep.py"],
-            "new/sub",
-            "new/sub/deep.py",
-        ),
-    ];
-    for (added, ignored, landed) in cases {
-        let repo = Repo::new(0);
-        repo.git(&["config", "merge.directoryRenames", "true"]);
-        // Put old/ under the whole stack, then rename it on the default branch.
-        repo.git(&["switch", "main"]);
-        write(&repo.root, "old/keep.py", "keep\n");
-        repo.git(&["add", "old"]);
-        repo.git(&["commit", "-m", "add old/"]);
-        repo.git(&["push", "origin", "main"]);
-        repo.set("base", json!(repo.git(&["rev-parse", "main"])));
-        repo.git(&["switch", "c"]);
-        ok(repo.sms(&["rebase", "--push"]));
-        for branch in ["a", "b", "c"] {
-            repo.publish_layer(branch, true);
-        }
-        repo.git(&["switch", "main"]);
-        repo.git(&["mv", "old", "new"]);
-        repo.git(&["commit", "-m", "rename old/ to new/"]);
-        repo.git(&["push", "origin", "main"]);
-        repo.set("base", json!(repo.git(&["rev-parse", "main"])));
-        repo.git(&["switch", "c"]);
-        for file in added {
-            write(&repo.root, file, "topic");
-        }
-        repo.git(&["add", "old"]);
-        repo.git(&["commit", "-m", "add under old/"]);
-        repo.publish_layer("c", false);
-        fs::write(repo.root.join(".git/info/exclude"), ignored).unwrap();
-        write(&repo.root, ignored, "local");
-
-        fails(
-            repo.sms(&["rebase"]),
-            "could overwrite an untracked or ignored local path",
-        );
-        assert_eq!(
-            fs::read_to_string(repo.root.join(ignored)).unwrap(),
-            "local"
-        );
-
-        // Out of the way, git does put the addition there.
-        fs::rename(repo.root.join(ignored), repo.temp.join("saved")).unwrap();
-        if ignored.starts_with(&format!("{landed}/")) {
-            fs::remove_dir(repo.root.join(landed)).unwrap();
-        }
-        ok(repo.sms(&["rebase", "--continue"]));
-        assert_eq!(fs::read_to_string(repo.root.join(landed)).unwrap(), "topic");
+fn repo_with_old_dir(files: &[(&str, &str)]) -> Repo {
+    let repo = Repo::new(0);
+    repo.git(&["config", "merge.directoryRenames", "true"]);
+    // Put old/ under the whole stack so later renames apply to all layers.
+    repo.git(&["switch", "main"]);
+    for (file, content) in files {
+        write(&repo.root, file, content);
     }
+    repo.git(&["add", "old"]);
+    repo.git(&["commit", "-m", "add old/"]);
+    repo.git(&["push", "origin", "main"]);
+    repo.set("base", json!(repo.git(&["rev-parse", "main"])));
+    repo.git(&["switch", "c"]);
+    ok(repo.sms(&["rebase", "--push"]));
+    for branch in ["a", "b", "c"] {
+        repo.publish_layer(branch, true);
+    }
+    repo
+}
+
+fn assert_directory_rename_protects_ignored(
+    rename_args: &[&str],
+    added: &[&str],
+    ignored: &str,
+    landed: &str,
+) {
+    let repo = repo_with_old_dir(&[("old/keep.py", "keep\n")]);
+    repo.git(&["switch", "main"]);
+    repo.git(rename_args);
+    repo.git(&["commit", "-m", "rename old/"]);
+    repo.git(&["push", "origin", "main"]);
+    repo.set("base", json!(repo.git(&["rev-parse", "main"])));
+    repo.git(&["switch", "c"]);
+    for file in added {
+        write(&repo.root, file, "topic");
+    }
+    repo.git(&["add", "old"]);
+    repo.git(&["commit", "-m", "add under old/"]);
+    repo.publish_layer("c", false);
+    fs::write(repo.root.join(".git/info/exclude"), ignored).unwrap();
+    write(&repo.root, ignored, "local");
+
+    fails(
+        repo.sms(&["rebase"]),
+        "could overwrite an untracked or ignored local path",
+    );
+    assert_eq!(
+        fs::read_to_string(repo.root.join(ignored)).unwrap(),
+        "local"
+    );
+
+    // Out of the way, git does put the addition there.
+    fs::rename(repo.root.join(ignored), repo.temp.join("saved")).unwrap();
+    if ignored.starts_with(&format!("{landed}/")) {
+        fs::remove_dir(repo.root.join(landed)).unwrap();
+    }
+    ok(repo.sms(&["rebase", "--continue"]));
+    assert_eq!(fs::read_to_string(repo.root.join(landed)).unwrap(), "topic");
+}
+
+#[test]
+fn rebase_protects_ignored_file_in_the_way_of_a_directory_rename() {
+    assert_directory_rename_protects_ignored(
+        &["mv", "old", "new"],
+        &["old/added.py"],
+        "new/added.py",
+        "new/added.py",
+    );
+}
+
+#[test]
+fn rebase_protects_ignored_dir_in_the_way_of_a_directory_rename() {
+    assert_directory_rename_protects_ignored(
+        &["mv", "old", "new"],
+        &["old/added.py"],
+        "new/added.py/cache",
+        "new/added.py",
+    );
+}
+
+#[test]
+fn rebase_protects_ignored_subdir_blocker_in_a_directory_rename() {
+    // Git only moves the nested file when a sibling of sub/ is added too.
+    assert_directory_rename_protects_ignored(
+        &["mv", "old", "new"],
+        &["old/added.py", "old/sub/deep.py"],
+        "new/sub",
+        "new/sub/deep.py",
+    );
+}
+
+#[test]
+fn rebase_protects_ignored_file_when_directory_is_renamed_to_repo_root() {
+    assert_directory_rename_protects_ignored(
+        &["mv", "old/keep.py", "keep.py"],
+        &["old/added.py"],
+        "added.py",
+        "added.py",
+    );
+}
+
+#[test]
+fn rebase_protects_ignored_file_when_deleted_file_is_kept_before_directory_rename() {
+    let repo = repo_with_old_dir(&[("old/keep.py", "keep\n"), ("old/x.py", "base\n")]);
+    repo.git(&["switch", "main"]);
+    write(&repo.root, "old/x.py", "upstream x\n");
+    repo.git(&["add", "old/x.py"]);
+    repo.git(&["commit", "-m", "modify old/x.py"]);
+    repo.git(&["push", "origin", "main"]);
+    repo.set("base", json!(repo.git(&["rev-parse", "main"])));
+
+    repo.git(&["switch", "c"]);
+    repo.git(&["rm", "old/x.py"]);
+    repo.git(&["commit", "-m", "delete old/x.py"]);
+    repo.git(&["mv", "old", "new"]);
+    repo.git(&["commit", "-m", "rename old/ to new/"]);
+    repo.publish_layer("c", false);
+
+    fails(repo.sms(&["rebase"]), "rebase stopped");
+    // Keep main's old/x.py; the next commit renames old/ to new/ and moves it.
+    repo.git(&["add", "old/x.py"]);
+    fs::write(repo.root.join(".git/info/exclude"), "new/x.py\n").unwrap();
+    write(&repo.root, "new/x.py", "local");
+
+    fails(
+        repo.sms(&["rebase", "--continue"]),
+        "could overwrite an untracked or ignored local path",
+    );
+    assert_eq!(
+        fs::read_to_string(repo.root.join("new/x.py")).unwrap(),
+        "local"
+    );
+
+    fs::rename(repo.root.join("new/x.py"), repo.temp.join("saved")).unwrap();
+    ok(repo.sms(&["rebase", "--continue"]));
+    assert_eq!(
+        fs::read_to_string(repo.root.join("new/x.py")).unwrap(),
+        "upstream x\n"
+    );
 }
 
 #[test]

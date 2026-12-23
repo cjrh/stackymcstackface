@@ -608,35 +608,47 @@ pub fn check_rebase_paths(target: &str, replay: Option<(&str, &str)>) -> Result<
     let changes = normalize(changes);
     let mut paths = nul_fields(&changes);
     let mut changed_roots = BTreeSet::new();
-    let mut added_files = BTreeSet::new();
-    let mut added_dirs = BTreeSet::new();
+    let mut relocatable_files = BTreeSet::new();
+    let mut relocatable_dirs = BTreeSet::new();
     let mut may_relocate = false;
+    let mut root_added = false;
     while let Some(status) = paths.next() {
         let path = paths.next().context("missing path in Git diff output")?;
         candidates.insert(path);
         changed_roots.insert(top_level(path));
-        may_relocate |= status.eq_ignore_ascii_case(b"D");
-        if status.eq_ignore_ascii_case(b"A") {
+        let added = status.eq_ignore_ascii_case(b"A");
+        let deleted = status.eq_ignore_ascii_case(b"D");
+        may_relocate |= deleted;
+        root_added |= added && !path.contains(&b'/');
+        // Track deletions as well as additions: a file deleted in an earlier
+        // commit of the layer and kept during conflict resolution looks like
+        // an addition to a later commit that renames its directory.
+        if added || deleted {
             let mut names = path.rsplit(|&byte| byte == b'/');
-            added_files.extend(names.next());
-            added_dirs.extend(names);
+            relocatable_files.extend(names.next());
+            relocatable_dirs.extend(names);
         }
     }
     for original in nul_fields(&untracked) {
         let path = normalize(original.strip_suffix(b"/").unwrap_or(original).to_vec());
         let root = top_level(&path);
-        // A directory rename can send an added file to another directory under
-        // a changed root. It keeps its name, so only a path sharing that name,
-        // or standing where one of its directories must go, is at risk.
+        // A directory rename can send an incoming file to another directory
+        // under a changed root—or to the repository root itself when a file is
+        // added at the top level. It keeps its name, so only a path sharing
+        // that name, or standing where one of its directories must go, is at
+        // risk.
+        let root_in_scope = has_name(&changed_roots, root)
+            || (root_added
+                && (has_name(&relocatable_files, root) || has_name(&relocatable_dirs, root)));
         let relocated = may_relocate
-            && has_name(&changed_roots, root)
+            && root_in_scope
             && (path
                 .split(|&byte| byte == b'/')
-                .any(|part| has_name(&added_files, part))
+                .any(|part| has_name(&relocatable_files, part))
                 || path
                     .rsplit(|&byte| byte == b'/')
                     .next()
-                    .is_some_and(|name| has_name(&added_dirs, name)));
+                    .is_some_and(|name| has_name(&relocatable_dirs, name)));
         if relocated || path_overlaps(&candidates, &path, replay.is_some()) {
             bail!(
                 "Git rebase could overwrite an untracked or ignored local path {:?}; move it aside before retrying",
